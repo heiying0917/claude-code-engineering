@@ -17,7 +17,8 @@ class UserService {
   async getUser(userId) {
     // 先查缓存
     if (this.cache.has(userId)) {
-      return this.cache.get(userId);
+      // 修复：返回浅拷贝，防止外部修改影响缓存中的原始对象
+      return { ...this.cache.get(userId) };
     }
 
     // 查数据库
@@ -30,64 +31,104 @@ class UserService {
       this.cache.set(userId, user);
     }
 
-    return user;
+    // 修复：返回浅拷贝，防止外部修改影响缓存中的原始对象
+    return user ? { ...user } : user;
   }
 
   /**
    * 更新用户积分
-   * BUG: 竞态条件 - 并发调用时会丢失更新
+   * 修复：使用原子 SQL 操作，避免并发时的竞态条件
    *
    * @param {string} userId
    * @param {number} points
+   * @param {object} [client] - 可选的事务客户端，用于在事务中执行
    * @returns {Promise<object>}
    */
-  async addPoints(userId, points) {
-    // 1. 读取当前积分
-    const user = await this.getUser(userId);
+  async addPoints(userId, points, client) {
+    const dbClient = client || this.db;
 
-    if (!user) {
+    // 使用原子操作更新积分，RETURNING 返回更新后的真实值
+    const result = await dbClient.query(
+      'UPDATE users SET points = COALESCE(points, 0) + $2 WHERE id = $1 RETURNING points',
+      [userId, points]
+    );
+
+    if (!result || result.length === 0) {
       throw new Error('User not found');
     }
 
-    // BUG: 这里存在竞态条件
-    // 如果两个请求同时执行，它们会读到相同的 currentPoints
-    // 然后各自计算 newPoints，导致其中一个更新被覆盖
-    const currentPoints = user.points || 0;
-    const newPoints = currentPoints + points;
+    const newPoints = result[0].points;
 
-    // 2. 更新积分
-    await this.db.query(
-      'UPDATE users SET points = $2 WHERE id = $1',
-      [userId, newPoints]
-    );
+    // 更新缓存：写入新对象，不修改旧引用
+    const cachedUser = this.cache.get(userId);
+    if (cachedUser) {
+      this.cache.set(userId, { ...cachedUser, points: newPoints });
+    }
 
-    // 3. 更新缓存
-    user.points = newPoints;
-    this.cache.set(userId, user);
-
-    return { userId, oldPoints: currentPoints, newPoints };
+    return { userId, newPoints };
   }
 
   /**
-   * 正确的实现应该使用原子操作：
-   * UPDATE users SET points = points + $2 WHERE id = $1
-   */
-
-  /**
    * 转移积分
-   * BUG: 没有事务，部分失败会导致数据不一致
+   * 修复：使用事务保证原子性，失败时回滚并清除相关缓存
    *
    * @param {string} fromUserId
    * @param {string} toUserId
    * @param {number} points
    */
   async transferPoints(fromUserId, toUserId, points) {
-    // BUG: 这两个操作不是原子的
-    // 如果第一个成功、第二个失败，积分就凭空消失了
-    await this.addPoints(fromUserId, -points);
-    await this.addPoints(toUserId, points);
+    if (points <= 0) {
+      throw new Error('转出积分必须大于 0');
+    }
 
-    return { from: fromUserId, to: toUserId, points };
+    // 检查数据库是否支持事务接口
+    if (!this.db.beginTransaction) {
+      // 不支持事务时回退到非事务模式（保留原有行为，但增加余额检查）
+      const fromUser = await this.getUser(fromUserId);
+      if (!fromUser) {
+        throw new Error('转出用户不存在');
+      }
+      if ((fromUser.points || 0) < points) {
+        throw new Error('转出用户积分不足');
+      }
+      await this.addPoints(fromUserId, -points);
+      await this.addPoints(toUserId, points);
+      return { from: fromUserId, to: toUserId, points };
+    }
+
+    const client = await this.db.beginTransaction();
+    try {
+      // 在事务内查询转出用户余额
+      const fromResult = await client.query(
+        'SELECT points FROM users WHERE id = $1 FOR UPDATE',
+        [fromUserId]
+      );
+      if (!fromResult || fromResult.length === 0) {
+        throw new Error('转出用户不存在');
+      }
+      const currentPoints = fromResult[0].points || 0;
+      if (currentPoints < points) {
+        throw new Error('转出用户积分不足');
+      }
+
+      // 在事务内执行两个原子操作
+      await this.addPoints(fromUserId, -points, client);
+      await this.addPoints(toUserId, points, client);
+
+      await this.db.commit(client);
+      return { from: fromUserId, to: toUserId, points };
+    } catch (error) {
+      // 回滚事务
+      try {
+        await this.db.rollback(client);
+      } catch (rollbackError) {
+        // 回滚失败时记录但不掩盖原始错误
+      }
+      // 清除相关缓存，防止缓存与数据库不一致
+      this.clearCache(fromUserId);
+      this.clearCache(toUserId);
+      throw error;
+    }
   }
 
   /**
